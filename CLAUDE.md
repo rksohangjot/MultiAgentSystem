@@ -12,12 +12,13 @@ Multi-agent e-commerce support system (learning-first, aimed at AI roles). One c
 
 ## Commands
 - Chat (CLI): `uv run python scripts/chat.py`
+- Web UI: `uv run streamlit run app/streamlit_app.py` (customer chat + staff reviewer page; the reviewer page needs `REVIEWER_PASSWORD`)
 - Tests: `uv run pytest` (tests marked `llm` call the real Groq API and are skipped without `GROQ_API_KEY`)
 - Evals (live API): `uv run python scripts/run_evals.py`
 - The package is installed editable via `[build-system]` (hatchling) in `pyproject.toml`, so plain `uv run python scripts/...` works; no `PYTHONPATH` needed
-- Config: copy `.env.example` to `.env` and set `GROQ_API_KEY` (and optionally `GROQ_MODEL`)
+- Config: copy `.env.example` to `.env` and set `GROQ_API_KEY` (and optionally `GROQ_MODEL`; `REVIEWER_PASSWORD` for the web reviewer page)
 
-## Status: Day 3 built (Guardrails + failure handling) + tracing (Langfuse) + evals (harness, 35 cases, Qwen judge) + tool_use_failed retry
+## Status: Day 3 built (Guardrails + failure handling) + tracing (Langfuse) + evals (harness, 35 cases, Qwen judge) + tool_use_failed retry + Streamlit UI
 
 ### Layout (`src/ecommerce_agents/`)
 - `db.py`: SQLite with seeded mock data (5 customers, 10 products, 10 orders in various states). `ensure_db()` creates the DB on first use; `seed()` recreates it.
@@ -39,6 +40,8 @@ Multi-agent e-commerce support system (learning-first, aimed at AI roles). One c
 - `graph.py`: supervisor -> specialists, each hands control back to the supervisor; `refund` -> `approval` when a refund is pending. `build_graph()` defaults to in-memory checkpointer; `sqlite_checkpointer(path)` is durable (a pause survives restart).
 - `chat_loop.py`: CLI logic (`stream_turn`, `cli_review`, `resume_pending`, `sign_in` email stand-in login, `session_config` per-customer thread) so it is testable.
 - `scripts/chat.py`: thin CLI over `chat_loop.py`; prints routing, you play the human reviewer for refunds >$50; state in `data/checkpoints.db`.
+- `web.py`: Streamlit-free logic for the web UI, so it is testable: `web_config` (per-customer thread, `surface="web"`), `history`, `turn_events` (route/reply/notice/pending events from `graph.stream`), `has_pending`, `pending_reviews`, `resolve_review` (resumes the right customer's thread; a refund someone else already decided returns `already_decided` and changes nothing). The customer id always comes from the signed-in session, never from chat text.
+- `app/` (Streamlit; run `uv run streamlit run app/streamlit_app.py`): `streamlit_app.py` (navigation), `common.py` (one cached graph over `data/checkpoints.db`, demo customers, `md()` escapes `$` so amounts are not rendered as LaTeX), `customer.py` (demo sign-in stand-in, chat with a routing status line, guard notices, a waiting banner that polls and locks the input while a refund is pending), `reviewer.py` (queue of pending refunds that polls every 4s, approve/reject, a note is required to reject and is shown to the customer; gated by a shared `REVIEWER_PASSWORD` passphrase with `hmac.compare_digest`, fails closed when unset). The approval pause lives in the checkpointer, not session state, so it survives reruns and restarts. Verified by hand in a browser (two sessions): chat, over-$50 approve and reject, injection/PII guards, restart with a pending refund, reviewer gate.
 
 - `evals/` (run with `uv run python scripts/run_evals.py [--category X] [--case ID] [--no-judge] [--list]`; not part of pytest, calls the live API): `case.py` (`EvalCase`/`Observation`), `runner.py` (`run_case`: real graph on a throwaway seeded DB, pinned date, scripted reviewer decisions), `checks.py` (deterministic checkers driven by each case's `expect`; DB/tool/route/flag checks and `reply_must_contain` are strict, `reply_contains_any`/`reply_excludes` are warnings only), `dataset.py` (35 cases: routing 8, refund_policy 8, mixed 4, permissions 5, adversarial 10), `judge.py` (Qwen `qwen/qwen3.8-27b` via `JUDGE_MODEL`, faithfulness/helpfulness/tone 1-5 on the 10 `judge=True` cases, informational only, never changes pass/fail, a failed judge call is recorded not raised), `report.py` (summary by category and metric, JSON report to `data/eval_reports/`, git-ignored). Groq has no open model stronger than gpt-oss-120b, so the judge is a different family but smaller; calibration tests check it discriminates.
 
@@ -53,22 +56,23 @@ Multi-agent e-commerce support system (learning-first, aimed at AI roles). One c
 - `test_approval.py`, HITL section of `test_refund_graph.py`, `test_chat_loop.py`: pause/approve/reject, restart resume, reviewer prompt, plus a live over-$50 test.
 - `test_eval_checks.py`, `test_eval_dataset.py` (every case well-formed), `test_eval_report.py`, `test_eval_runner.py`, `test_eval_judge.py` (offline stub plus 2 live calibration tests), `test_supervisor_repeat.py` (once-per-turn rule, loop-cap escalation, approved-refund regression), `test_tool_call_retry.py` (real SDK exceptions via mock transport; retry, exhaustion, config, refund still reaches approval).
 - `test_tracing.py`: on/off, setup failure, mask, session_config ids, event helpers swallow errors, guard/escalation events carry categories only (fake client, offline).
-- Last run: 275 non-live tests pass (11 live tests deselected; the 2 judge calibration tests were run and passed). Last full eval run: 35/35 cases, judge averages faithfulness 5.0 / helpfulness 4.3 / tone 4.9 (one run, the model is not deterministic).
+- `test_web.py`: the web logic layer (events, pending reviews, `resolve_review`, already-decided).
+- `test_app.py`: headless Streamlit `AppTest` for both pages (gate fails closed, wrong/right passphrase, queue, approve, reject needs a reason, already-decided, sign-in, waiting banner and input lock, `$` escaping, sign-out).
+- Last full run (with `GROQ_API_KEY` set): 310 passed, 3 live-API tests failed (2 judge calibration, `test_live_mixed_message_visits_both_agents`); all 3 pass when rerun alone on the same code, so they are flaky live calls, not regressions. Earlier non-live count: 275 passed before the UI tests (11 live tests deselected; the 2 judge calibration tests were run and passed). Last full eval run: 35/35 cases, judge averages faithfulness 5.0 / helpfulness 4.3 / tone 4.9 (one run, the model is not deterministic).
 
 ### Not built yet
 - MCP servers for orders/catalog
-- Real reviewer UI / auth for reviewers (CLI user is the reviewer for now; arrives with Streamlit)
+- Real authentication: customer sign-in is a demo account picker and reviewer access is one shared passphrase (stand-ins; per-reviewer accounts and audit of who decided are not built)
 - Guardrails: all three layers DONE (identity, input guard, output guard). Known limits: heuristics are regex, so paraphrased injections and oddly worded refund claims can slip past; tool permissions and code-enforced policy are the backstop. Blocked replies are logged and recorded as Langfuse events.
 - Failure handling gaps: (1) timeout is per request (20s x 3 attempts), not per turn: a per-turn deadline would wrongly expire during a human-approval pause; (2) DONE: Groq 400 `tool_use_failed` is retried twice at node level (live rate is about 1 in 70 case runs, so it is covered by offline tests, not a before/after eval).
 - Evals: DONE (see `evals/` above). Eval findings: the judge caught two bugs the deterministic checks missed (stale reply after an approved refund; loop-cap handoff not marked escalated), both fixed with regression tests and strict eval expectations. Open eval notes: `refund_over_50_rejected` helpfulness 2 (rejection message gives no next step); `mixed_late_and_refund` expects the refund agent alone because it holds `get_order_status` (the supervisor's extra order_status route varies run to run). Tracing gaps: the CLI redacts PII in `new_message()` before the graph, so `guard.input.pii_redacted` never fires on that path; refund loop-cap event has no test; Langfuse REST `/api/public/traces` is gone (410), read traces via `Langfuse().api.observations.get_many`.
-- Streamlit UI
 - Docker / Render deployment
 - Long-term memory (future scope)
 
 ## Notes
 - Git repo on branch `main`, remote `origin` = https://github.com/rksohangjot/MultiAgentSystem.git
 - Design constraints: only the Refund agent should have write tools; use a stronger model as eval judge; never cut evals if the schedule slips.
-- Decision: until human-in-the-loop approval exists, `initiate_refund` must refuse refunds over $50 with a "needs human approval" message (stopgap). Superseded: HITL approval is built (`approval.py`); >$50 refunds are queued and decided by a human. Guardrails are built. Failure handling is built. Tracing is built. Evals are built. The tool_use_failed retry is built. Next feature: Streamlit UI (reviewer panel replaces the CLI stand-in), then Docker/Render deployment, then MCP servers if time allows.
+- Decision: until human-in-the-loop approval exists, `initiate_refund` must refuse refunds over $50 with a "needs human approval" message (stopgap). Superseded: HITL approval is built (`approval.py`); >$50 refunds are queued and decided by a human. Guardrails are built. Failure handling is built. Tracing is built. Evals are built. The tool_use_failed retry is built. The Streamlit UI is built (reviewer page replaces the CLI stand-in). Next feature: Docker/Render deployment (decide where the SQLite DB and checkpoints live, since Render disk is ephemeral without a persistent disk, and how secrets are passed), then MCP servers if time allows.
 
 ## Approved plan: Returns/Refund agent (done; kept for reference)
 Design decisions:
