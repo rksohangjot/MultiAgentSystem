@@ -1,0 +1,17 @@
+# Secrets and local state never go into the image.
+.env
+.env.*
+!.env.example
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/eval_reports/
+
+.git
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+tests
+scripts
+.claude
