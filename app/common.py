@@ -26,4 +26,4 @@ def demo_customers() -> list[dict]:
 
 def md(text: str) -> str:
     """Escape `$` so amounts like $89.00 are not rendered as LaTeX."""
-    return text.replace("$", "\$")
+    return text.replace("$", "\\$")
